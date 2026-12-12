@@ -1,5 +1,10 @@
 # Changelog
 
+## Version 2.2.7.5003 (Meridian local build of 2.2.7.0, not upstream)
+- The emergency stop (`KeepTrackingOff`) is process-wide: it also reaches a polar alignment running as a sequence instruction, a run that is just starting, and a run that is already in its cleanup; any run that started before it leaves tracking off. It is checked before the restore, after every wait and once more after tracking was turned on, so a stop that comes while tracking is being turned on turns it off again.
+- The two non-slewing reads of the cleanup are one device-polling interval apart (at least 2 s), and the log says when the mount did not read still twice in a row within 15 s instead of "still slewing".
+- Two start messages close together can no longer both pass the "previous run still ending" check, and a start message followed by a stop before its run exists no longer starts a run.
+
 ## Version 2.2.7.5002 (Meridian local build of 2.2.7.0, not upstream)
 - After an early end, tracking is turned back on only when it was on when the run started or the run itself turned it on; a run started with tracking stopped and cancelled before the first turn leaves it stopped.
 - The cleanup waits for the mount's next status refresh (2.5 s), then for two non-slewing reads in a row (15 s at most) and the profile's settle time, and checks again that the mount is connected and not parked before turning tracking on. A mount still slewing after 15 s is also shown as a warning notification. The log says tracking was "requested" and warns when the mount then reports tracking off.
