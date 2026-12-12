@@ -1,5 +1,8 @@
 # Changelog
 
+## Version 2.2.7.5001 (Meridian local build of 2.2.7.0, not upstream)
+- A run that ends early - cancelled, interrupted by the sequencer, its window closed, stopped through the message broker, or failed - leaves the mount tracking at the sidereal rate when the mount is connected and not parked. "Stop Tracking when done?" now applies only when the run finishes by itself below the alignment tolerance.
+
 ## Version 2.2.7.0
 - OAPA: controllers running firmware 1.2.2 are found again. The status frame's version field is accepted, the run-current and hold-current settings are sent in the command format the firmware parses, and moves finish at the whole step the controller reaches instead of timing out.
 - OAPA: connecting waits for boards that restart when the port is opened, repeats the status probe, and tries the last port that worked first.

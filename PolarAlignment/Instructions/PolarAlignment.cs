@@ -399,6 +399,8 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
         /// <param name="token">When a cancel signal is triggered from outside, this token can be used to register to it or check if it is cancelled</param>
         /// <returns></returns>
         public override async Task Execute(IProgress<ApplicationStatus> externalProgress, CancellationToken token) {
+            // Meridian: true only when the run finished by itself below the alignment tolerance
+            var autoFinished = false;
             try {
                 using (var localCTS = CancellationTokenSource.CreateLinkedTokenSource(token)) {
                     Guid correlatedGuid = Guid.NewGuid();
@@ -618,6 +620,7 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
                                         $"Total Error: {Math.Round(totalErrorMinutes, 2)}'{Environment.NewLine}" +
                                         $"Automatically finishing polar alignment.",
                                         TimeSpan.FromMinutes(1));
+                                    autoFinished = true;
                                     localCTS.Cancel();
                                 } else if (autoFinishGate.Consecutive > 0) {
                                     Logger.Info($"Total Error {Math.Round(totalErrorMinutes, 2)}' is below alignment tolerance ({AlignmentTolerance}'), awaiting confirmation solve ({autoFinishGate.Consecutive}/{autoFinishGate.RequiredConsecutive}).");
@@ -661,9 +664,48 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
                 } catch (Exception) { }
                 IsPaused = false;
                 externalProgress?.Report(GetStatus(string.Empty));
-                if (Properties.Settings.Default.StopTrackingWhenDone) {
-                    SetTrackingSidereal(false);
+                if (autoFinished) {
+                    if (Properties.Settings.Default.StopTrackingWhenDone) {
+                        SetTrackingSidereal(false);
+                    }
+                } else {
+                    await RestoreTrackingAfterEarlyEnd();
                 }
+            }
+        }
+
+        /// <summary>
+        /// Meridian patch: after a run that ended early (cancelled, interrupted, closed or failed), leave the mount
+        /// tracking at the sidereal rate instead of applying "Stop tracking when done". Motion was already stopped by
+        /// the existing paths (MoveToNextPoint resets the axis rate); this only waits for the mount to report it is no
+        /// longer slewing, then turns tracking on. No AbortSlew is sent.
+        /// </summary>
+        private async Task RestoreTrackingAfterEarlyEnd() {
+            try {
+                var info = telescopeMediator.GetInfo();
+                if (info == null || !info.Connected) {
+                    Logger.Info("TPPA ended early; mount not connected, tracking left as is (Meridian patch)");
+                    return;
+                }
+                if (info.AtPark) {
+                    Logger.Info("TPPA ended early; mount parked, tracking left as is (Meridian patch)");
+                    return;
+                }
+                var waited = Stopwatch.StartNew();
+                while (telescopeMediator.GetInfo().Slewing && waited.Elapsed < TimeSpan.FromSeconds(15)) {
+                    await Task.Delay(500);
+                }
+                if (telescopeMediator.GetInfo().Slewing) {
+                    Logger.Warning("TPPA ended early; mount still slewing after 15 s, tracking not changed (Meridian patch)");
+                    return;
+                }
+                try {
+                    telescopeMediator.SetTrackingMode(Equipment.Interfaces.TrackingMode.Sidereal);
+                } catch (Exception) { }
+                var trackingOn = telescopeMediator.SetTrackingEnabled(true);
+                Logger.Info($"TPPA ended early; motion stopped, sidereal tracking set ON (mount reports tracking: {trackingOn}) (Meridian patch)");
+            } catch (Exception ex) {
+                Logger.Error("TPPA ended early; turning sidereal tracking on failed (Meridian patch)", ex);
             }
         }
 
