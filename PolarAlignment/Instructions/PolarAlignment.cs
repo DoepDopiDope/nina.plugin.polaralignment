@@ -359,6 +359,10 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
         }
 
         private void SetTrackingSidereal(bool onOff) {
+            if (onOff) {
+                // Meridian: the run itself asked for tracking, so an early end may restore it
+                runTurnedTrackingOn = true;
+            }
             try {
 
                 telescopeMediator.SetTrackingMode(Equipment.Interfaces.TrackingMode.Sidereal);
@@ -401,6 +405,14 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
         public override async Task Execute(IProgress<ApplicationStatus> externalProgress, CancellationToken token) {
             // Meridian: true only when the run finished by itself below the alignment tolerance
             var autoFinished = false;
+            // Meridian: per-run state for the cleanup path
+            keepTrackingOff = false;
+            runTurnedTrackingOn = false;
+            trackingOnBeforeRun = false;
+            try {
+                var startInfo = telescopeMediator.GetInfo();
+                trackingOnBeforeRun = startInfo != null && startInfo.Connected && startInfo.TrackingEnabled;
+            } catch (Exception) { }
             try {
                 using (var localCTS = CancellationTokenSource.CreateLinkedTokenSource(token)) {
                     Guid correlatedGuid = Guid.NewGuid();
@@ -664,7 +676,11 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
                 } catch (Exception) { }
                 IsPaused = false;
                 externalProgress?.Report(GetStatus(string.Empty));
-                if (autoFinished) {
+                if (keepTrackingOff) {
+                    // Meridian: emergency stop (stop message with KeepTrackingOff): upstream behaviour, tracking off
+                    Logger.Info("TPPA stopped with KeepTrackingOff; turning tracking off (Meridian patch)");
+                    SetTrackingSidereal(false);
+                } else if (autoFinished) {
                     if (Properties.Settings.Default.StopTrackingWhenDone) {
                         SetTrackingSidereal(false);
                     }
@@ -674,14 +690,34 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
             }
         }
 
+        // Meridian patch: set by an emergency stop (stop message with KeepTrackingOff = true) before the cancel;
+        // cleared at the start of Execute.
+        private volatile bool keepTrackingOff;
+        // Meridian patch: tracking state when Execute started, and whether the run itself turned tracking on.
+        private volatile bool trackingOnBeforeRun;
+        private volatile bool runTurnedTrackingOn;
+
+        /// <summary>
+        /// Meridian patch: the run being stopped must leave tracking off (emergency stop). Call before cancelling.
+        /// </summary>
+        public void RequestKeepTrackingOff() {
+            keepTrackingOff = true;
+        }
+
         /// <summary>
         /// Meridian patch: after a run that ended early (cancelled, interrupted, closed or failed), leave the mount
         /// tracking at the sidereal rate instead of applying "Stop tracking when done". Motion was already stopped by
         /// the existing paths (MoveToNextPoint resets the axis rate); this only waits for the mount to report it is no
         /// longer slewing, then turns tracking on. No AbortSlew is sent.
+        /// Tracking is turned on only when it was on when the run started or the run itself turned it on, and not when
+        /// an emergency stop (KeepTrackingOff) arrives meanwhile. Takes up to about 2.5 s + 15 s + the profile's settle time.
         /// </summary>
         private async Task RestoreTrackingAfterEarlyEnd() {
             try {
+                if (!trackingOnBeforeRun && !runTurnedTrackingOn) {
+                    Logger.Info("TPPA ended early; tracking was off when the run started and the run did not turn it on, tracking left as is (Meridian patch)");
+                    return;
+                }
                 var info = telescopeMediator.GetInfo();
                 if (info == null || !info.Connected) {
                     Logger.Info("TPPA ended early; mount not connected, tracking left as is (Meridian patch)");
@@ -691,21 +727,69 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
                     Logger.Info("TPPA ended early; mount parked, tracking left as is (Meridian patch)");
                     return;
                 }
+                // Slewing comes from NINA's cached mount info, refreshed about every 2 s: wait for at least one refresh
+                // after the stop, then require two non-slewing reads in a row. Every wait ends at once on an emergency stop.
+                var stillReads = 0;
+                await WaitUnlessKeepTrackingOff(TimeSpan.FromSeconds(2.5));
                 var waited = Stopwatch.StartNew();
-                while (telescopeMediator.GetInfo().Slewing && waited.Elapsed < TimeSpan.FromSeconds(15)) {
-                    await Task.Delay(500);
+                while (!keepTrackingOff) {
+                    stillReads = telescopeMediator.GetInfo().Slewing ? 0 : stillReads + 1;
+                    if (stillReads >= 2 || waited.Elapsed >= TimeSpan.FromSeconds(15)) {
+                        break;
+                    }
+                    await WaitUnlessKeepTrackingOff(TimeSpan.FromSeconds(1));
                 }
-                if (telescopeMediator.GetInfo().Slewing) {
+                if (!keepTrackingOff && stillReads < 2) {
                     Logger.Warning("TPPA ended early; mount still slewing after 15 s, tracking not changed (Meridian patch)");
+                    Notification.ShowWarning("Three Point Polar Alignment ended early and the mount still reports slewing after 15 s. Tracking was not changed; check the mount.");
+                    return;
+                }
+                // Settle the same way a normal RA turn does before it turns tracking on
+                var settle = profileService.ActiveProfile.TelescopeSettings.SettleTime;
+                if (settle > 0) {
+                    await WaitUnlessKeepTrackingOff(TimeSpan.FromSeconds(settle));
+                }
+                if (keepTrackingOff) {
+                    // An emergency stop arrived while this run was ending
+                    Logger.Info("TPPA ended early; KeepTrackingOff received while ending, turning tracking off (Meridian patch)");
+                    SetTrackingSidereal(false);
+                    return;
+                }
+                info = telescopeMediator.GetInfo();
+                if (info == null || !info.Connected) {
+                    Logger.Info("TPPA ended early; mount disconnected while waiting, tracking left as is (Meridian patch)");
+                    return;
+                }
+                if (info.AtPark) {
+                    Logger.Info("TPPA ended early; mount parked while waiting, tracking left as is (Meridian patch)");
                     return;
                 }
                 try {
                     telescopeMediator.SetTrackingMode(Equipment.Interfaces.TrackingMode.Sidereal);
                 } catch (Exception) { }
                 var trackingOn = telescopeMediator.SetTrackingEnabled(true);
-                Logger.Info($"TPPA ended early; motion stopped, sidereal tracking set ON (mount reports tracking: {trackingOn}) (Meridian patch)");
+                var why = trackingOnBeforeRun ? "it was on when the run started" : "the run had turned it on";
+                Logger.Info($"TPPA ended early; motion stopped, sidereal tracking ON requested because {why} (mount reports tracking: {trackingOn}) (Meridian patch)");
+                if (!trackingOn) {
+                    Logger.Warning("TPPA ended early; sidereal tracking ON was requested but the mount reports tracking False (Meridian patch)");
+                }
             } catch (Exception ex) {
                 Logger.Error("TPPA ended early; turning sidereal tracking on failed (Meridian patch)", ex);
+            }
+        }
+
+        /// <summary>
+        /// Meridian patch: waits up to the given time in short steps and returns early once an emergency stop
+        /// (KeepTrackingOff) has been received. Not cancellable otherwise: the run's own token is already cancelled.
+        /// </summary>
+        private async Task WaitUnlessKeepTrackingOff(TimeSpan time) {
+            var sw = Stopwatch.StartNew();
+            while (!keepTrackingOff && sw.Elapsed < time) {
+                var left = time - sw.Elapsed;
+                if (left <= TimeSpan.Zero) {
+                    break;
+                }
+                await Task.Delay(left < TimeSpan.FromMilliseconds(250) ? left : TimeSpan.FromMilliseconds(250));
             }
         }
 

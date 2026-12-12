@@ -1,5 +1,12 @@
 # Changelog
 
+## Version 2.2.7.5002 (Meridian local build of 2.2.7.0, not upstream)
+- After an early end, tracking is turned back on only when it was on when the run started or the run itself turned it on; a run started with tracking stopped and cancelled before the first turn leaves it stopped.
+- The cleanup waits for the mount's next status refresh (2.5 s), then for two non-slewing reads in a row (15 s at most) and the profile's settle time, and checks again that the mount is connected and not parked before turning tracking on. A mount still slewing after 15 s is also shown as a warning notification. The log says tracking was "requested" and warns when the mount then reports tracking off.
+- A stop message with `KeepTrackingOff` = true (sent through the Advanced API 2.2.15.5003 or later as an emergency stop) leaves tracking off, as upstream does; it also applies when it arrives while a run is still ending.
+- A start, from the panel or the message broker, is refused while the previous run has not fully ended ("TPPA start refused: previous run still ending" / "a run is already in progress"), in the log, a notification and the progress topic.
+- The "Stop Tracking when done?" tooltip describes the new behaviour.
+
 ## Version 2.2.7.5001 (Meridian local build of 2.2.7.0, not upstream)
 - A run that ends early - cancelled, interrupted by the sequencer, its window closed, stopped through the message broker, or failed - leaves the mount tracking at the sidereal rate when the mount is connected and not parked. "Stop Tracking when done?" now applies only when the run finishes by itself below the alignment tolerance.
 

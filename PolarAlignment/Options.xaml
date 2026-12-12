@@ -35,7 +35,7 @@
     <s:String x:Key="LogErrorToolTip">When enabled, TPPA writes the current longitude, latitude, altitude error, azimuth error, and total error to its polar-alignment log during continuous updates.</s:String>
     <s:String x:Key="RefractionAdjustmentToolTip">Controls whether TPPA computes the polar error with refraction-aware topocentric coordinates.</s:String>
     <s:String x:Key="UseContinuousErrorEstimatorToolTip">When enabled, TPPA uses the experimental time-aware continuous estimator for live correction error. When disabled, TPPA uses the legacy image-plane calculation.</s:String>
-    <s:String x:Key="StopTrackingWhenDoneToolTip">When enabled, TPPA turns sidereal tracking off in its cleanup path after the run ends.</s:String>
+    <s:String x:Key="StopTrackingWhenDoneToolTip">Stop tracking after the run finishes below the tolerance; an interrupted run leaves tracking on</s:String>
     <s:String x:Key="AutoPauseToolTip">When enabled, TPPA pauses itself after each continuous-correction update.</s:String>
     <s:String x:Key="PolarAlignmentSystemToolTip">Selects which hardware adjustment system TPPA exposes as the active alignment system: None, UPAS, or OAPA.</s:String>
     <s:String x:Key="ReverseAzimuthToolTip">Negates azimuth-axis nudge and move commands sent through the selected hardware system.</s:String>
