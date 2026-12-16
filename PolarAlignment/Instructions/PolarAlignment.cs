@@ -454,6 +454,7 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
             Interlocked.Exchange(ref runStartStamp, pendingStart != 0 ? pendingStart : Stopwatch.GetTimestamp());
             runTurnedTrackingOn = false;
             trackingOnBeforeRun = false;
+            startOnlyTrackingOn = false;
             try {
                 var startInfo = telescopeMediator.GetInfo();
                 trackingOnBeforeRun = startInfo != null && startInfo.Connected && startInfo.TrackingEnabled;
@@ -533,7 +534,13 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
                             await telescopeMediator.SlewToCoordinatesAsync(Coordinates.Coordinates, localCTS.Token);
                         } else {
                             Logger.Info($"Starting from current position {telescopeMediator.GetCurrentPosition()}");
+                            // Meridian: upstream 2.2.9.0 turns tracking on here before the first capture. That alone does not
+                            // count as the run having turned tracking on: a run that started with tracking off and ends before
+                            // its first turn leaves tracking off again (RestoreTrackingAfterEarlyEnd).
+                            var turnedOnBefore = runTurnedTrackingOn;
                             SetTrackingSidereal(true);
+                            runTurnedTrackingOn = turnedOnBefore;
+                            startOnlyTrackingOn = !trackingOnBeforeRun;
                         }
 
                     } else {
@@ -759,9 +766,10 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
                                     // twice in a row: this is the single completion policy of a bridge run. The
                                     // session is ended here, so the run leaves the alignment like a finished
                                     // alignment instead of a cancelled one.
-                                    await FinishBridgeSessionAsync(bridgeSession, measurement);
                                     // Meridian: a bridge run finished below the tolerance, confirmed twice: a finished run, not an early end
+                                    // (set first, so a finish that throws still counts as finished)
                                     autoFinished = true;
+                                    await FinishBridgeSessionAsync(bridgeSession, measurement);
                                     return;
                                 } else {
                                     Logger.Info($"[Bridge] The controller asked to verify, but the tolerance is not confirmed twice in a row yet ({Math.Round(measurement.TotalErrorArcMin, 2)}' vs tolerance {AlignmentTolerance}'). The next measurement answers it.");
@@ -857,6 +865,8 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
         // Meridian patch: tracking state when Execute started, and whether the run itself turned tracking on.
         private volatile bool trackingOnBeforeRun;
         private volatile bool runTurnedTrackingOn;
+        // Meridian patch: tracking was off at the start and only upstream's tracking-on before the first capture turned it on
+        private volatile bool startOnlyTrackingOn;
 
         /// <summary>
         /// Meridian patch: an emergency stop (stop message with KeepTrackingOff = true). Every run that started before
@@ -892,6 +902,13 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
         /// </summary>
         private async Task RestoreTrackingAfterEarlyEnd() {
             try {
+                if (!trackingOnBeforeRun && !runTurnedTrackingOn && startOnlyTrackingOn) {
+                    // Upstream's start-of-run tracking-on is the only thing that switched it on: back to how it was.
+                    // The emergency-stop checks are the caller's (finally) and come first; a stop makes this off as well.
+                    Logger.Info("TPPA ended early; tracking was off when the run started and only the start-of-run tracking-on had turned it on, turning tracking off again (Meridian patch)");
+                    SetTrackingSidereal(false);
+                    return;
+                }
                 if (!trackingOnBeforeRun && !runTurnedTrackingOn) {
                     Logger.Info("TPPA ended early; tracking was off when the run started and the run did not turn it on, tracking left as is (Meridian patch)");
                     return;

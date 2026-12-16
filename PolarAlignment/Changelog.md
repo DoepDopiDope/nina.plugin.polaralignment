@@ -5,7 +5,7 @@
 - The Meridian tracking patch (2.2.7.5001 to 2.2.7.5003) carried onto upstream 2.2.9.0: a run that ends early (cancelled, interrupted by the sequencer, window closed, stopped through the message broker, or failed) leaves the mount tracking at the sidereal rate when tracking was on at the start or the run turned it on; Stop Tracking when done? applies only to a run that finishes by itself below the tolerance (including a bridge run confirmed by its controller).
 - A stop message with `KeepTrackingOff` = true (emergency stop, Advanced API 2.2.15.5003 or later) leaves tracking off, process-wide, for the panel's run and for a sequence instruction, also when it arrives during the cleanup.
 - A start while the previous run has not fully ended is refused; a start followed by a stop before its run exists does not start a run.
-- With upstream's new sidereal tracking before the first capture (start from current position), an early end restores that tracking; an emergency stop still turns it off.
+- Upstream's new sidereal tracking before the first capture (start from current position) does not count as the run having turned tracking on: a run that started with tracking off and ends before its first turn leaves tracking off again; an emergency stop turns it off in any case.
 - The post-build copy into the NINA plugins folder is opt-in (`-p:DeployToNina=true`, Debug only).
 
 ## Version 2.2.9.0
