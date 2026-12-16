@@ -18,6 +18,7 @@ using Nito.AsyncEx;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel.Composition;
+using System.Diagnostics;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -37,6 +38,19 @@ namespace NINA.Plugins.PolarAlignment.Dockables {
         private IWeatherDataMediator weatherDataMediator;
         private readonly IGuiderMediator guiderMediator;
         private CancellationTokenSource executeCTS;
+        private readonly IMessageBroker messageBroker;
+        // Meridian: 1 while ExecuteCommand's Execute has not fully returned (including the tracking cleanup)
+        private int executeRunning;
+        // Meridian: a broker start kicked off and not yet reached ExecuteCommand (Stopwatch timestamp; 0 = none)
+        private long brokerStartKickedAt;
+        private readonly object brokerStartLock = new object();
+        // Meridian: Stopwatch timestamp of the last stop message (any kind)
+        private long lastStopStamp;
+
+        private bool BrokerStartPending() {
+            var kicked = Interlocked.Read(ref brokerStartKickedAt);
+            return kicked != 0 && Stopwatch.GetTimestamp() - kicked < 5 * Stopwatch.Frequency;
+        }
         private const string StartAlignmentTopic = $"{nameof(PolarAlignmentPlugin)}_{nameof(DockablePolarAlignmentVM)}_StartAlignment";
         private const string StopAlignmentTopic = $"{nameof(PolarAlignmentPlugin)}_{nameof(DockablePolarAlignmentVM)}_StopAlignment";
 
@@ -67,10 +81,32 @@ namespace NINA.Plugins.PolarAlignment.Dockables {
 
             this.PolarAlignment = new Instructions.PolarAlignment(profileService, cameraMediator, imagingMediator, fwMediator, telescopeMediator, plateSolveFactory, domeMediator, weatherDataMediator, new DummyService(), messageBroker, guiderMediator);
 
+            this.messageBroker = messageBroker;
+
             ExecuteCommand = new AsyncCommand<bool>(
-                async () => { 
-                    using (executeCTS = new CancellationTokenSource()) {
-                        return await Execute(new Progress<ApplicationStatus>(p => Status = p), executeCTS.Token); 
+                async () => {
+                    // Meridian: one run at a time; a cancelled run may still be ending (up to ~20 s)
+                    var claimed = Interlocked.CompareExchange(ref executeRunning, 1, 0) == 0;
+                    // A broker start has now reached its run (or was refused here): no longer pending
+                    var kickedAt = Interlocked.Exchange(ref brokerStartKickedAt, 0);
+                    if (!claimed) {
+                        await RefuseStart();
+                        return false;
+                    }
+                    try {
+                        // A stop message that came after this broker start was sent but before its run exists would
+                        // otherwise cancel nothing: the run does not start.
+                        if (kickedAt != 0 && Interlocked.Read(ref lastStopStamp) >= kickedAt) {
+                            Logger.Warning("TPPA start dropped: a stop message arrived before the run began (Meridian patch)");
+                            return false;
+                        }
+                        // Before the cancel source exists: an emergency stop from now on counts for this run
+                        PolarAlignment.MarkRunStarting();
+                        using (executeCTS = new CancellationTokenSource()) {
+                            return await Execute(new Progress<ApplicationStatus>(p => Status = p), executeCTS.Token);
+                        }
+                    } finally {
+                        Volatile.Write(ref executeRunning, 0);
                     }
                 },
                 (object o) => { return ((PolarAlignment as Instructions.PolarAlignment).Validate() && cameraMediator.IsFreeToCapture(this)); });
@@ -184,6 +220,14 @@ namespace NINA.Plugins.PolarAlignment.Dockables {
         public async Task OnMessageReceived(IMessage message) {
             if (message.Topic == StartAlignmentTopic) {
                 try {
+                  // Meridian: check, set the settings and kick the run off as one step, so that two start messages
+                  // close together cannot both pass the check; refuse before touching the settings of a run that is
+                  // still going or ending, or of a start kicked off less than 5 s ago whose run has not begun yet.
+                  var refused = false;
+                  lock (brokerStartLock) {
+                    if (Volatile.Read(ref executeRunning) != 0 || BrokerStartPending()) {
+                        refused = true;
+                    } else {
                     try {
                         Logger.Info($"Received message to start polar alignment. {JsonConvert.SerializeObject(message.Content)}");
                     } catch (Exception) {
@@ -261,15 +305,52 @@ namespace NINA.Plugins.PolarAlignment.Dockables {
                         PolarAlignment.SearchRadius = searchRadius;
                     }
 
+                    Interlocked.Exchange(ref brokerStartKickedAt, Stopwatch.GetTimestamp());
                     _ = ExecuteCommand.ExecuteAsync(null);
+                    }
+                  }
+                  if (refused) {
+                      await RefuseStart();
+                  }
                 } catch (Exception ex) {
                     Logger.Error(ex);
                 }
             } else if (message.Topic == StopAlignmentTopic) {
                 try {
-                    Logger.Info("Received message to stop polar alignment");
+                    // Meridian: KeepTrackingOff = true (emergency stop, Advanced API 2.2.15.5003+) leaves tracking off
+                    var keepTrackingOff = TryGetValue<bool?>(message.Content, "KeepTrackingOff", out var keepOff) && keepOff == true;
+                    Logger.Info($"Received message to stop polar alignment{(keepTrackingOff ? " (KeepTrackingOff)" : string.Empty)}");
+                    if (keepTrackingOff) {
+                        // Process-wide: also reaches a TPPA instruction running in a NINA sequence, and a run that is
+                        // starting or still ending; set whether or not this panel runs one.
+                        Instructions.PolarAlignment.RequestEmergencyTrackingOff();
+                    }
+                    Interlocked.Exchange(ref lastStopStamp, Stopwatch.GetTimestamp());
                     executeCTS?.Cancel();
                 } catch {}
+            }
+        }
+
+        /// <summary>
+        /// Meridian: a start while the previous run has not fully returned is refused. The text goes to the log, a
+        /// notification and the progress topic, which the Advanced API relays to its TPPA socket as a Status.
+        /// </summary>
+        private async Task RefuseStart() {
+            bool ending;
+            try {
+                ending = executeCTS?.IsCancellationRequested ?? false;
+            } catch (Exception) {
+                ending = false;
+            }
+            var text = ending
+                ? "TPPA start refused: previous run still ending"
+                : "TPPA start refused: a run is already in progress";
+            Logger.Warning($"{text} (Meridian patch)");
+            Notification.ShowWarning(text);
+            try {
+                await messageBroker.Publish(new Instructions.PolarAlignmentProgressMessage(Guid.NewGuid(), new ApplicationStatus { Source = "TPPA", Status = text }));
+            } catch (Exception ex) {
+                Logger.Error(ex);
             }
         }
 
